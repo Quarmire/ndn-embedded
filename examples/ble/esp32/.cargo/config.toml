@@ -1,0 +1,33 @@
+# Pick a chip + target with these aliases (build + flash + monitor via the
+# espflash runner):
+#
+#   cargo c3   # WeAct ESP32-C3 Core Board (RISC-V)
+#   cargo s3   # Seeed XIAO ESP32-S3 (Xtensa)
+[alias]
+c3 = "run --release --no-default-features --features esp32c3 --target riscv32imc-unknown-none-elf"
+s3 = "run --release --no-default-features --features esp32s3 --target xtensa-esp32s3-none-elf"
+
+[target.riscv32imc-unknown-none-elf]
+runner = "espflash flash --monitor"
+rustflags = [
+    "-C", "link-arg=-Tlinkall.x",
+    "-C", "force-frame-pointers",
+    # ESP32-C3 is single-core RISC-V without atomic CAS; route Arc/Bytes
+    # through portable-atomic (Cargo features) + this single-core polyfill.
+    "--cfg=portable_atomic_unsafe_assume_single_core",
+]
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor"
+rustflags = [
+    "-C", "link-arg=-Tlinkall.x",
+    "-C", "force-frame-pointers",
+]
+
+[env]
+ESP_LOG = "info"
+
+# Rebuild core/alloc from source. Required for the tier-3 xtensa target and to
+# apply the portable-atomic rustflag consistently on RISC-V.
+[unstable]
+build-std = ["alloc", "core"]

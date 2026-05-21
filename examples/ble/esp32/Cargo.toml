@@ -1,0 +1,87 @@
+[package]
+name = "ndn-ble-esp32"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone — NOT part of the ndn-rs workspace. The esp-rs dep tree is
+# incompatible with the host workspace. Pick a chip with `cargo c3` / `cargo s3`
+# (aliases in .cargo/config.toml). Verified on a WeAct ESP32-C3 Core Board and
+# a Seeed XIAO ESP32-S3.
+[workspace]
+
+[features]
+# Exactly one chip feature must be enabled (the cargo aliases do this).
+esp32c3 = [
+    "esp-hal/esp32c3",
+    "esp-radio/esp32c3",
+    "esp-rtos/esp32c3",
+    "esp-println/esp32c3",
+    "esp-backtrace/esp32c3",
+    "esp-bootloader-esp-idf/esp32c3",
+    "esp-storage/esp32c3",
+    # RISC-V (no atomic CAS in hardware) needs portable-atomic; Xtensa doesn't.
+    "ndn-embedded/portable-atomic",
+    "ndn-packet/portable-atomic",
+]
+esp32s3 = [
+    "esp-hal/esp32s3",
+    "esp-radio/esp32s3",
+    "esp-rtos/esp32s3",
+    "esp-println/esp32s3",
+    "esp-backtrace/esp32s3",
+    "esp-bootloader-esp-idf/esp32s3",
+    "esp-storage/esp32s3",
+]
+
+[dependencies]
+ndn-embedded = { path = "../../../crates/extension/ndn-embedded", features = ["ble", "alloc"] }
+ndn-tlv      = { path = "../../../crates/spec/ndn-tlv", default-features = false }
+ndn-packet   = { path = "../../../crates/spec/ndn-packet", default-features = false }
+
+# esp-rs ecosystem — current published releases, mutually compatible with no
+# [patch] override. Chip feature comes from this crate's esp32c3/esp32s3
+# features above.
+esp-hal                = { version = "1.1.1", features = ["unstable"] }
+esp-radio              = { version = "0.18.0", features = ["ble", "log-04", "unstable"] }
+esp-rtos               = { version = "0.3.0", features = ["embassy", "esp-alloc", "esp-radio", "log-04"] }
+esp-alloc              = "0.10.0"
+esp-println            = { version = "0.17.0", features = ["log-04"] }
+esp-backtrace          = { version = "0.19.0", features = ["panic-handler", "println"] }
+esp-bootloader-esp-idf = "0.5.0"
+esp-storage            = "0.9.0"
+
+embassy-executor     = "0.10"
+embassy-futures      = "0.1"
+embassy-sync         = "0.7"
+embassy-time         = "0.5"
+embassy-embedded-hal = "0.6"
+
+trouble-host = { version = "0.6.0", features = ["default-packet-pool-mtu-255"] }
+
+heapless    = "0.9"
+nb          = "1"
+static_cell = "2.1"
+log         = "0.4"
+
+[[bin]]
+name = "ndn-ble-esp32"
+path = "src/main.rs"
+
+# Boot diagnostics — GPIO8 LED, ESP32-C3 only (the XIAO S3 has no user LED).
+[[bin]]
+name = "blink-only"
+path = "src/bin/blink_only.rs"
+required-features = ["esp32c3"]
+
+[[bin]]
+name = "blink-rtos"
+path = "src/bin/blink_rtos.rs"
+required-features = ["esp32c3"]
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+lto = true

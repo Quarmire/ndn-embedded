@@ -1,0 +1,6 @@
+[toolchain]
+# The esp-rs Rust fork (via `espup install`) builds both the Xtensa
+# (xtensa-esp32s3-none-elf) and RISC-V (riscv32imc-unknown-none-elf) targets,
+# so one toolchain covers every supported chip. Installed with:
+#   cargo install espup && espup install
+channel = "esp"
