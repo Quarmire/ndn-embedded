@@ -35,7 +35,7 @@ esp32s3 = [
 ]
 
 [dependencies]
-ndn-embedded = { path = "../../../crates/extension/ndn-embedded", features = ["ble", "alloc"] }
+ndn-embedded = { path = "../../../crates/extension/ndn-embedded", features = ["ble", "alloc", "embassy"] }
 ndn-tlv      = { path = "../../../crates/spec/ndn-tlv", default-features = false }
 ndn-packet   = { path = "../../../crates/spec/ndn-packet", default-features = false }
 
