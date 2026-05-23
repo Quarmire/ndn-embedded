@@ -4,6 +4,7 @@
 use bytes::Bytes;
 use ndn_fwd_core::pipeline::{ForwardAction, InterestDecision};
 use ndn_fwd_core::store::{CsStore, NoCs, PitStore};
+use ndn_fwd_core::strategy::{BestRoute, Strategy};
 use ndn_packet::{Data, Interest, lp::LpPacket};
 
 use crate::clock::Clock;
@@ -217,10 +218,15 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             let _ = ndn_packet::interest::decrement_hop_limit_in_place(raw);
         }
 
-        // Enact the forwarding decision as an action list. Best-route yields a
-        // single immediate forward today; a strategy may yield several, or
-        // scheduled / suppressed ones — the shell enacts whatever it's given.
-        let actions = [ForwardAction::Now(nexthop)];
+        // The strategy turns the FIB's candidate nexthops into an action list;
+        // the shell enacts whatever it emits. Best-route over the single
+        // constrained-FIB nexthop yields one immediate forward today; the same
+        // seam carries multicast / scheduled / suppressed actions once the FIB
+        // offers multiple nexthops.
+        let mut actions: heapless::Vec<ForwardAction<FaceId>, 4> = heapless::Vec::new();
+        BestRoute.decide(&[nexthop], incoming_face, &mut |a| {
+            let _ = actions.push(a);
+        });
         self.enact(&actions, raw, name_hash, faces, now_ms);
     }
 
