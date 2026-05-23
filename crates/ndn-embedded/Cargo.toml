@@ -22,6 +22,7 @@ default  = []
 alloc    = ["dep:hashbrown"]  # heap allocator present
 cs       = []                 # enable content store
 ipc      = []                 # app-to-forwarder SPSC queues
+sched    = []                 # scheduled forwards (ForwardAction::After) + overhear suppression
 mgmt     = ["alloc"]         # read-only NFD ForwarderStatus dataset (/localhost/nfd/status/general)
 ble      = []                 # BLE GATT face (BlePlatform trait + EmbeddedBleFace)
 ## `ChannelBlePlatform` — a `BlePlatform` backed by a pair of embassy

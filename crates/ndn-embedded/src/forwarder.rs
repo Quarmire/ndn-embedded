@@ -2,7 +2,7 @@
 //! Interest/Data/LP pipeline; `run_one_tick` purges expired PIT entries.
 
 use bytes::Bytes;
-use ndn_fwd_core::pipeline::InterestDecision;
+use ndn_fwd_core::pipeline::{ForwardAction, InterestDecision};
 use ndn_fwd_core::store::{CsStore, NoCs, PitStore};
 use ndn_packet::{Data, Interest, lp::LpPacket};
 
@@ -28,6 +28,24 @@ const MAX_FRAGMENT_WIRE: usize = 1500;
 /// insert and satisfy.
 const MAX_NAME_COMPONENTS: usize = 32;
 
+/// Scheduled-forward queue capacity (feature `sched`).
+#[cfg(feature = "sched")]
+const MAX_PENDING: usize = 8;
+/// Max wire bytes buffered per scheduled forward (feature `sched`); larger
+/// Interests can't be scheduled and fall through to an immediate send.
+#[cfg(feature = "sched")]
+const MAX_SCHEDULED_WIRE: usize = 256;
+
+/// A forward deferred by `ForwardAction::After` until `fire_ms`, keyed by
+/// `name_hash` so overhearing the same Interest can cancel (suppress) it.
+#[cfg(feature = "sched")]
+struct PendingForward {
+    fire_ms: u32,
+    face: FaceId,
+    name_hash: u64,
+    wire: heapless::Vec<u8, MAX_SCHEDULED_WIRE>,
+}
+
 /// `P` = PIT capacity, `F` = FIB capacity, `C` = clock impl, `Cs` = Content
 /// Store (defaults to [`NoCs`] — no caching — for the constrained floor).
 pub struct Forwarder<const P: usize, const F: usize, C: Clock, Cs: CsStore = NoCs> {
@@ -35,6 +53,9 @@ pub struct Forwarder<const P: usize, const F: usize, C: Clock, Cs: CsStore = NoC
     pub fib: Fib<F>,
     pub cs: Cs,
     clock: C,
+    /// Forwards deferred by `ForwardAction::After`, drained in `run_one_tick`.
+    #[cfg(feature = "sched")]
+    pending: heapless::Vec<PendingForward, MAX_PENDING>,
 }
 
 impl<const P: usize, const F: usize, C: Clock> Forwarder<P, F, C, NoCs> {
@@ -45,6 +66,8 @@ impl<const P: usize, const F: usize, C: Clock> Forwarder<P, F, C, NoCs> {
             fib,
             cs: NoCs,
             clock,
+            #[cfg(feature = "sched")]
+            pending: heapless::Vec::new(),
         }
     }
 }
@@ -57,6 +80,8 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             fib,
             cs,
             clock,
+            #[cfg(feature = "sched")]
+            pending: heapless::Vec::new(),
         }
     }
 
@@ -84,8 +109,27 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
         }
     }
 
-    pub fn run_one_tick(&mut self) {
+    /// Periodic housekeeping: fire any scheduled forwards now due (feature
+    /// `sched`) and purge expired PIT entries. `faces` is needed to emit the
+    /// due forwards.
+    pub fn run_one_tick(&mut self, faces: &mut [&mut dyn ErasedFace]) {
         let now = self.clock.now_ms();
+        #[cfg(feature = "sched")]
+        {
+            let mut i = 0;
+            while i < self.pending.len() {
+                // fire_ms <= now under wrapping u32 arithmetic.
+                let due = now.wrapping_sub(self.pending[i].fire_ms) < 0x8000_0000;
+                if due {
+                    let p = self.pending.remove(i);
+                    send_to(faces, p.face, &p.wire);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        #[cfg(not(feature = "sched"))]
+        let _ = &mut *faces;
         self.pit.purge_expired(now);
     }
 
@@ -107,6 +151,11 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             .map(|c| c.value.as_ref())
             .collect();
         let now_ms = self.clock.now_ms();
+
+        // Overhearing the same Interest cancels any forward we had scheduled for
+        // it — the suppression mechanic (feature `sched`; no-op otherwise).
+        #[cfg(feature = "sched")]
+        self.overhear(crate::pit::hash_name(components.as_slice()));
 
         // Local management query: answer /localhost/nfd/status/general from the
         // live table counts and stop. (Feature `mgmt`; no-op otherwise.)
@@ -157,6 +206,8 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             .map(|d| d.as_millis() as u32)
             .unwrap_or(DEFAULT_LIFETIME_MS);
 
+        let name_hash = crate::pit::hash_name(components.as_slice());
+
         // PIT insert goes through the storage trait, keyed by the same
         // component slices used for the FIB lookup.
         self.pit
@@ -166,9 +217,67 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             let _ = ndn_packet::interest::decrement_hop_limit_in_place(raw);
         }
 
-        if let Some(face) = faces.iter_mut().find(|f| f.face_id() == nexthop) {
-            let _ = face.send(raw);
+        // Enact the forwarding decision as an action list. Best-route yields a
+        // single immediate forward today; a strategy may yield several, or
+        // scheduled / suppressed ones — the shell enacts whatever it's given.
+        let actions = [ForwardAction::Now(nexthop)];
+        self.enact(&actions, raw, name_hash, faces, now_ms);
+    }
+
+    /// Enact a strategy's forwarding actions for an Interest `wire`. `Now`
+    /// sends immediately (multiple = multicast); `After` schedules (feature
+    /// `sched`) or, without a scheduler, degrades to an immediate send.
+    fn enact(
+        &mut self,
+        actions: &[ForwardAction<FaceId>],
+        wire: &[u8],
+        _name_hash: u64,
+        faces: &mut [&mut dyn ErasedFace],
+        _now_ms: u32,
+    ) {
+        for action in actions {
+            match *action {
+                ForwardAction::Now(face) => send_to(faces, face, wire),
+                ForwardAction::After(face, _delay) => {
+                    #[cfg(feature = "sched")]
+                    self.schedule(face, _now_ms.wrapping_add(_delay), _name_hash, wire);
+                    #[cfg(not(feature = "sched"))]
+                    send_to(faces, face, wire);
+                }
+            }
         }
+    }
+
+    /// Buffer a forward to fire at `fire_ms` (feature `sched`). Over-sized wires
+    /// (> `MAX_SCHEDULED_WIRE`) can't be scheduled and are dropped; a full queue
+    /// evicts the oldest entry.
+    #[cfg(feature = "sched")]
+    fn schedule(&mut self, face: FaceId, fire_ms: u32, name_hash: u64, wire: &[u8]) {
+        let mut buf: heapless::Vec<u8, MAX_SCHEDULED_WIRE> = heapless::Vec::new();
+        if buf.extend_from_slice(wire).is_err() {
+            return;
+        }
+        if self.pending.is_full() {
+            let _ = self.pending.remove(0);
+        }
+        let _ = self.pending.push(PendingForward { fire_ms, face, name_hash, wire: buf });
+    }
+
+    /// Cancel any scheduled forward for `name_hash` — the suppression mechanic
+    /// when the same Interest is overheard before our timer fires (feature
+    /// `sched`). Returns whether anything was cancelled.
+    #[cfg(feature = "sched")]
+    fn overhear(&mut self, name_hash: u64) -> bool {
+        let before = self.pending.len();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].name_hash == name_hash {
+                let _ = self.pending.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.pending.len() != before
     }
 
     fn process_data(
@@ -254,6 +363,13 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
                 _ => {}
             }
         }
+    }
+}
+
+/// Send `wire` out the face with id `face_id`, if present in `faces`.
+fn send_to(faces: &mut [&mut dyn ErasedFace], face_id: FaceId, wire: &[u8]) {
+    if let Some(face) = faces.iter_mut().find(|f| f.face_id() == face_id) {
+        let _ = face.send(wire);
     }
 }
 
@@ -490,6 +606,73 @@ mod tests {
             assert_eq!(face0.sent[0].as_slice(), &dbuf[..dn]);
             assert_eq!(face1.sent.len(), 0, "must not forward on a cache hit");
             assert_eq!(fw.pit.len(), 0, "no PIT entry on a cache hit");
+        }
+    }
+
+    /// `enact` fans an Interest out to every `Now` face (multicast-ready),
+    /// which the single-nexthop send path could not do.
+    #[test]
+    fn enact_multicasts_to_all_now_faces() {
+        let mut fw = make_forwarder();
+        let mut f0 = MockFace::new(0);
+        let mut f1 = MockFace::new(2);
+        let actions = [ForwardAction::Now(0u8), ForwardAction::Now(2u8)];
+        {
+            let mut faces: [&mut dyn ErasedFace; 2] = [&mut f0, &mut f1];
+            fw.enact(&actions, b"wire", 0xABCD, &mut faces, 0);
+        }
+        assert_eq!(f0.sent.len(), 1);
+        assert_eq!(f1.sent.len(), 1);
+    }
+
+    #[cfg(feature = "sched")]
+    mod sched {
+        use super::*;
+        use crate::clock::Clock;
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        /// A clock the test can advance (no_std: borrows a stack atomic).
+        struct SharedClock<'a>(&'a AtomicU32);
+        impl Clock for SharedClock<'_> {
+            fn now_ms(&self) -> u32 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        #[test]
+        fn after_fires_on_the_tick_when_due() {
+            let now = AtomicU32::new(0);
+            let mut fw = Forwarder::<16, 4, _>::new(Fib::<4>::new(), SharedClock(&now));
+            let mut f1 = MockFace::new(1);
+            {
+                let mut faces: [&mut dyn ErasedFace; 1] = [&mut f1];
+                fw.enact(&[ForwardAction::After(1, 100)], b"deferred", 0x11, &mut faces, 0);
+                assert_eq!(fw.pending.len(), 1, "scheduled, not yet sent");
+                fw.run_one_tick(&mut faces); // now=0 — not due
+                assert_eq!(fw.pending.len(), 1, "still pending before the delay");
+                now.store(100, Ordering::Relaxed);
+                fw.run_one_tick(&mut faces); // now=100 — due
+                assert_eq!(fw.pending.len(), 0, "drained after firing");
+            }
+            assert_eq!(f1.sent.len(), 1, "scheduled forward fires once due");
+            assert_eq!(f1.sent[0].as_slice(), b"deferred");
+        }
+
+        #[test]
+        fn overhearing_suppresses_a_scheduled_forward() {
+            let now = AtomicU32::new(0);
+            let mut fw = Forwarder::<16, 4, _>::new(Fib::<4>::new(), SharedClock(&now));
+            let mut f1 = MockFace::new(1);
+            {
+                let mut faces: [&mut dyn ErasedFace; 1] = [&mut f1];
+                fw.enact(&[ForwardAction::After(1, 100)], b"deferred", 0x22, &mut faces, 0);
+                assert_eq!(fw.pending.len(), 1);
+                assert!(fw.overhear(0x22), "overhear cancels the pending forward");
+                assert_eq!(fw.pending.len(), 0);
+                now.store(200, Ordering::Relaxed);
+                fw.run_one_tick(&mut faces);
+            }
+            assert_eq!(f1.sent.len(), 0, "suppressed forward must never fire");
         }
     }
 }
