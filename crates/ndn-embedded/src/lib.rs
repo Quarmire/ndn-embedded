@@ -34,6 +34,7 @@ pub mod face;
 pub mod fib;
 pub mod forwarder;
 pub mod pit;
+pub mod signals;
 pub mod wire;
 
 #[cfg(feature = "cs")]
@@ -64,3 +65,4 @@ pub use face::{ErasedFace, Face, FaceId};
 pub use fib::{Fib, FibEntry};
 pub use forwarder::Forwarder;
 pub use pit::{Pit, PitEntry};
+pub use signals::SignalTable;

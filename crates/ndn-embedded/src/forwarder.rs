@@ -6,6 +6,7 @@ use ndn_fwd_core::pipeline::{ForwardAction, InterestDecision};
 use ndn_fwd_core::store::{CsStore, NoCs, PitStore};
 use ndn_fwd_core::strategy::{BestRoute, Strategy};
 use ndn_packet::{Data, Interest, lp::LpPacket};
+use ndn_signals_core::NoSignals;
 
 use crate::clock::Clock;
 use crate::face::{ErasedFace, FaceId};
@@ -224,7 +225,9 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
         // seam carries multicast / scheduled / suppressed actions once the FIB
         // offers multiple nexthops.
         let mut actions: heapless::Vec<ForwardAction<FaceId>, 4> = heapless::Vec::new();
-        BestRoute.decide(&[nexthop], incoming_face, &mut |a| {
+        // The built-in forwarder is signal-agnostic (BestRoute ignores the
+        // view); measured strategies read a real store via the same seam.
+        BestRoute.decide(&[nexthop], incoming_face, &NoSignals, &mut |a| {
             let _ = actions.push(a);
         });
         self.enact(&actions, raw, name_hash, faces, now_ms);

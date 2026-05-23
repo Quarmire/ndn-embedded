@@ -38,6 +38,7 @@ portable-atomic = ["ndn-packet/portable-atomic", "bytes/extra-platforms"]
 ndn-tlv    = { workspace = true }
 ndn-packet = { workspace = true }
 ndn-fwd-core = { workspace = true }
+ndn-signals-core = { workspace = true }
 ndn-mgmt-wire = { workspace = true }
 heapless   = { workspace = true }
 nb         = { workspace = true }
