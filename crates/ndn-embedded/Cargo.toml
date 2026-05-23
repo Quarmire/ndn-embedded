@@ -1,0 +1,50 @@
+[package]
+name = "ndn-embedded"
+description = "Minimal NDN forwarder for bare-metal embedded targets (no_std)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# This crate is always #![no_std]. It never gains a `std` feature.
+# Target: ARM Cortex-M, RISC-V, ESP32, and similar bare-metal MCUs.
+#
+# Basic usage (no heap allocator required):
+#   ndn-embedded = { path = "...", features = [] }
+#
+# With heap allocator (ESP32, Cortex-M with allocator):
+#   ndn-embedded = { path = "...", features = ["alloc"] }
+
+[package.metadata.scope]
+classification = "extension"
+
+[features]
+default  = []
+alloc    = ["dep:hashbrown"]  # heap allocator present
+cs       = []                 # enable content store
+ipc      = []                 # app-to-forwarder SPSC queues
+ble      = []                 # BLE GATT face (BlePlatform trait + EmbeddedBleFace)
+## `ChannelBlePlatform` — a `BlePlatform` backed by a pair of embassy
+## channels, for bridging an async GATT server (e.g. trouble-host) to the
+## synchronous `EmbeddedBleFace`. Pulls in `embassy-sync`.
+embassy  = ["ble", "dep:embassy-sync"]
+## Route Arc/Bytes through portable-atomic on no-CAS targets (riscv32imc etc.).
+## See `ndn-packet`'s `portable-atomic` feature for the trade-offs.
+portable-atomic = ["ndn-packet/portable-atomic", "bytes/extra-platforms"]
+
+[dependencies]
+ndn-tlv    = { workspace = true }
+ndn-packet = { workspace = true }
+ndn-fwd-core = { workspace = true }
+heapless   = { workspace = true }
+nb         = { workspace = true }
+bytes      = { workspace = true }
+hashbrown  = { version = "0.15", optional = true, default-features = false }
+embassy-sync = { version = "0.7", optional = true, default-features = false }
+
+[dev-dependencies]
+# Host-side tests have full std available via cfg(test)
+ndn-tlv    = { workspace = true, features = ["std"] }
+ndn-packet = { workspace = true, features = ["std"] }
+# Cross-impl conformance: drive the shared vectors through the native trie too.
+ndn-store  = { workspace = true }
+bytes      = { workspace = true, features = ["std"] }

@@ -1,0 +1,476 @@
+//! Single-threaded NDN forwarder. `process_packet` walks the
+//! Interest/Data/LP pipeline; `run_one_tick` purges expired PIT entries.
+
+use bytes::Bytes;
+use ndn_fwd_core::pipeline::InterestDecision;
+use ndn_fwd_core::store::{CsStore, NoCs, PitStore};
+use ndn_packet::{Data, Interest, lp::LpPacket};
+
+use crate::clock::Clock;
+use crate::face::{ErasedFace, FaceId};
+use crate::fib::Fib;
+use crate::pit::Pit;
+
+const T_INTEREST: u8 = 0x05;
+const T_DATA: u8 = 0x06;
+/// NDNLPv2 outer TLV.
+const T_LP: u8 = 0x64;
+
+const DEFAULT_LIFETIME_MS: u32 = 4000;
+
+/// Upper bound on an LP-wrapped Interest fragment we copy to a stack scratch
+/// buffer in order to decrement its HopLimit. Sized to a classic MTU; larger
+/// fragments are dropped rather than forwarded undecremented.
+const MAX_FRAGMENT_WIRE: usize = 1500;
+
+/// Cap on name components extracted for FIB lookup and PIT keying. The same cap
+/// is used on the Interest and Data paths so a name's PIT key is identical on
+/// insert and satisfy.
+const MAX_NAME_COMPONENTS: usize = 32;
+
+/// `P` = PIT capacity, `F` = FIB capacity, `C` = clock impl, `Cs` = Content
+/// Store (defaults to [`NoCs`] — no caching — for the constrained floor).
+pub struct Forwarder<const P: usize, const F: usize, C: Clock, Cs: CsStore = NoCs> {
+    pub pit: Pit<P>,
+    pub fib: Fib<F>,
+    pub cs: Cs,
+    clock: C,
+}
+
+impl<const P: usize, const F: usize, C: Clock> Forwarder<P, F, C, NoCs> {
+    /// A forwarder with no Content Store.
+    pub fn new(fib: Fib<F>, clock: C) -> Self {
+        Self {
+            pit: Pit::new(),
+            fib,
+            cs: NoCs,
+            clock,
+        }
+    }
+}
+
+impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, Cs> {
+    /// A forwarder backed by the given Content Store.
+    pub fn with_cs(fib: Fib<F>, clock: C, cs: Cs) -> Self {
+        Self {
+            pit: Pit::new(),
+            fib,
+            cs,
+            clock,
+        }
+    }
+
+    /// Main entry point; runs the Interest/Data pipeline against `faces`.
+    ///
+    /// `raw` is the caller-owned receive buffer, taken by mutable reference so
+    /// the forwarder can decrement an Interest's HopLimit in place without
+    /// allocating (sans-IO: the I/O shell owns the buffer, the core mutates and
+    /// re-emits it).
+    pub fn process_packet(
+        &mut self,
+        raw: &mut [u8],
+        incoming_face: FaceId,
+        faces: &mut [&mut dyn ErasedFace],
+    ) {
+        if raw.is_empty() {
+            return;
+        }
+
+        match raw[0] {
+            T_INTEREST => self.process_interest(raw, incoming_face, faces),
+            T_DATA => self.process_data(raw, incoming_face, faces),
+            T_LP => self.process_lp(raw, incoming_face, faces),
+            _ => {}
+        }
+    }
+
+    pub fn run_one_tick(&mut self) {
+        let now = self.clock.now_ms();
+        self.pit.purge_expired(now);
+    }
+
+    fn process_interest(
+        &mut self,
+        raw: &mut [u8],
+        incoming_face: FaceId,
+        faces: &mut [&mut dyn ErasedFace],
+    ) {
+        let Ok(interest) = Interest::decode(Bytes::copy_from_slice(raw)) else {
+            return;
+        };
+
+        let nonce = interest.nonce().unwrap_or(0);
+        let components: heapless::Vec<&[u8], MAX_NAME_COMPONENTS> = interest
+            .name
+            .components()
+            .iter()
+            .map(|c| c.value.as_ref())
+            .collect();
+        let now_ms = self.clock.now_ms();
+
+        // Content Store hit: serve the cached Data straight back to the
+        // requester and stop — no forwarding, no PIT entry. (No-op with NoCs.)
+        if let Some(cached) = self.cs.lookup(components.as_slice(), now_ms) {
+            if let Some(face) = faces.iter_mut().find(|f| f.face_id() == incoming_face) {
+                let _ = face.send(cached);
+            }
+            return;
+        }
+
+        // The admission + forwarding decision tree is single-sourced in
+        // ndn-fwd-core, which queries the FIB/PIT through the storage traits;
+        // this shell only applies the result.
+        let decision = ndn_fwd_core::pipeline::decide_interest_with(
+            &self.fib,
+            &self.pit,
+            components.as_slice(),
+            interest.hop_limit(),
+            nonce,
+            incoming_face,
+        );
+
+        let InterestDecision::Forward { nexthop, decrement_hop_limit } = decision else {
+            return;
+        };
+
+        let lifetime_ms = interest
+            .lifetime()
+            .map(|d| d.as_millis() as u32)
+            .unwrap_or(DEFAULT_LIFETIME_MS);
+
+        // PIT insert goes through the storage trait, keyed by the same
+        // component slices used for the FIB lookup.
+        self.pit
+            .record_pending(components.as_slice(), incoming_face, nonce, lifetime_ms, now_ms);
+
+        if decrement_hop_limit {
+            let _ = ndn_packet::interest::decrement_hop_limit_in_place(raw);
+        }
+
+        if let Some(face) = faces.iter_mut().find(|f| f.face_id() == nexthop) {
+            let _ = face.send(raw);
+        }
+    }
+
+    fn process_data(
+        &mut self,
+        raw: &[u8],
+        _incoming_face: FaceId,
+        faces: &mut [&mut dyn ErasedFace],
+    ) {
+        let Ok(data) = Data::decode(Bytes::copy_from_slice(raw)) else {
+            return;
+        };
+
+        let components: heapless::Vec<&[u8], MAX_NAME_COMPONENTS> = data
+            .name
+            .components()
+            .iter()
+            .map(|c| c.value.as_ref())
+            .collect();
+
+        let freshness_ms = data
+            .meta_info()
+            .and_then(|mi| mi.freshness_period)
+            .map(|d| d.as_millis() as u32)
+            .unwrap_or(0);
+        let now_ms = self.clock.now_ms();
+
+        // The Data decision is single-sourced in ndn-fwd-core: it satisfies any
+        // pending Interest(s) through the PIT trait, sends the Data to each
+        // recorded downstream face via the closure, and admits solicited Data to
+        // the Content Store. Unsolicited Data (no PIT match) is dropped.
+        let _ = ndn_fwd_core::pipeline::decide_data(
+            &mut self.pit,
+            &mut self.cs,
+            components.as_slice(),
+            raw,
+            freshness_ms,
+            now_ms,
+            |incoming_face| {
+                if let Some(face) = faces.iter_mut().find(|f| f.face_id() == incoming_face) {
+                    let _ = face.send(raw);
+                }
+            },
+        );
+    }
+
+    fn process_lp(&mut self, raw: &[u8], incoming_face: FaceId, faces: &mut [&mut dyn ErasedFace]) {
+        let Ok(lp) = LpPacket::decode(Bytes::copy_from_slice(raw)) else {
+            return;
+        };
+
+        if lp.nack.is_some() {
+            if let Some(fragment) = lp.fragment
+                && let Ok(interest) = Interest::decode(fragment)
+            {
+                let components: heapless::Vec<&[u8], MAX_NAME_COMPONENTS> = interest
+                    .name
+                    .components()
+                    .iter()
+                    .map(|c| c.value.as_ref())
+                    .collect();
+                self.pit.discard_pending(components.as_slice());
+            }
+            return;
+        }
+
+        if let Some(fragment) = lp.fragment {
+            let frag_slice = fragment.as_ref();
+            if frag_slice.is_empty() {
+                return;
+            }
+            match frag_slice[0] {
+                T_INTEREST => {
+                    // The fragment is an owned, immutable `Bytes`; copy it into a
+                    // bounded scratch buffer so the Interest path can decrement
+                    // HopLimit in place. Over-sized fragments are dropped.
+                    let mut scratch: heapless::Vec<u8, MAX_FRAGMENT_WIRE> = heapless::Vec::new();
+                    if scratch.extend_from_slice(frag_slice).is_err() {
+                        return;
+                    }
+                    self.process_interest(&mut scratch, incoming_face, faces);
+                }
+                T_DATA => self.process_data(frag_slice, incoming_face, faces),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fib::FibEntry;
+    use crate::fib::prefix_hash;
+    use crate::wire::{encode_data, encode_interest};
+    use crate::{Fib, NoOpClock};
+
+    struct MockFace {
+        id: FaceId,
+        sent: heapless::Vec<heapless::Vec<u8, 512>, 8>,
+    }
+
+    impl MockFace {
+        fn new(id: FaceId) -> Self {
+            Self {
+                id,
+                sent: heapless::Vec::new(),
+            }
+        }
+    }
+
+    impl ErasedFace for MockFace {
+        fn recv(&mut self, _buf: &mut [u8]) -> nb::Result<usize, ()> {
+            Err(nb::Error::WouldBlock)
+        }
+
+        fn send(&mut self, buf: &[u8]) -> nb::Result<(), ()> {
+            let mut v = heapless::Vec::new();
+            for &b in buf {
+                let _ = v.push(b);
+            }
+            let _ = self.sent.push(v);
+            Ok(())
+        }
+
+        fn face_id(&self) -> FaceId {
+            self.id
+        }
+    }
+
+    fn make_forwarder() -> Forwarder<16, 4, NoOpClock> {
+        let mut fib = Fib::<4>::new();
+        fib.add(FibEntry {
+            prefix_hash: prefix_hash(&[b"ndn"]),
+            prefix_len: 1,
+            nexthop: 1,
+            cost: 0,
+        });
+        Forwarder::new(fib, NoOpClock)
+    }
+
+    #[test]
+    fn interest_forwarded_and_pit_inserted() {
+        let mut fw = make_forwarder();
+        let mut face0 = MockFace::new(0);
+        let mut face1 = MockFace::new(1);
+
+        let mut interest_buf = [0u8; 256];
+        let n = encode_interest(
+            &mut interest_buf,
+            &[b"ndn", b"sensor"],
+            42,
+            4000,
+            false,
+            false,
+        )
+        .unwrap();
+
+        {
+            let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+            fw.process_packet(&mut interest_buf[..n], 0, &mut faces);
+        }
+
+        assert_eq!(face1.sent.len(), 1);
+        assert_eq!(fw.pit.len(), 1);
+    }
+
+    #[test]
+    fn hop_limit_decremented_on_forward() {
+        let mut fw = make_forwarder();
+        let mut face0 = MockFace::new(0);
+        let mut face1 = MockFace::new(1);
+
+        // Hand-built Interest /ndn with Nonce=42 and HopLimit=5:
+        //   05 10                      Interest, len 16
+        //     07 05 08 03 6e 64 6e     Name = /ndn
+        //     0a 04 00 00 00 2a        Nonce = 42
+        //     22 01 05                 HopLimit = 5  (TLV type 0x22)
+        let mut wire = [
+            0x05, 0x10, 0x07, 0x05, 0x08, 0x03, b'n', b'd', b'n', 0x0a, 0x04, 0x00, 0x00, 0x00,
+            0x2a, 0x22, 0x01, 0x05,
+        ];
+        const HOP_LIMIT_BYTE: usize = 17;
+        assert_eq!(wire[HOP_LIMIT_BYTE], 5);
+
+        {
+            let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+            fw.process_packet(&mut wire, 0, &mut faces);
+        }
+
+        assert_eq!(face1.sent.len(), 1, "Interest must be forwarded on face 1");
+        assert_eq!(
+            face1.sent[0][HOP_LIMIT_BYTE], 4,
+            "forwarded HopLimit must be decremented to 4"
+        );
+        // The forwarder mutates the caller's buffer in place (sans-IO).
+        assert_eq!(wire[HOP_LIMIT_BYTE], 4);
+    }
+
+    #[test]
+    fn duplicate_nonce_dropped() {
+        let mut fw = make_forwarder();
+        let mut face0 = MockFace::new(0);
+        let mut face1 = MockFace::new(1);
+
+        let mut buf = [0u8; 256];
+        let n = encode_interest(&mut buf, &[b"ndn", b"sensor"], 99, 4000, false, false).unwrap();
+
+        {
+            let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+            fw.process_packet(&mut buf[..n], 0, &mut faces);
+            fw.process_packet(&mut buf[..n], 0, &mut faces);
+        }
+
+        assert_eq!(face1.sent.len(), 1);
+        assert_eq!(fw.pit.len(), 1);
+    }
+
+    #[test]
+    fn data_satisfies_pit() {
+        let mut fw = make_forwarder();
+        let mut face0 = MockFace::new(0);
+        let mut face1 = MockFace::new(1);
+
+        let mut ibuf = [0u8; 256];
+        let n = encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
+        {
+            let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+            fw.process_packet(&mut ibuf[..n], 0, &mut faces);
+        }
+        assert_eq!(fw.pit.len(), 1);
+
+        let mut dbuf = [0u8; 256];
+        let dn = encode_data(&mut dbuf, &[b"ndn", b"sensor"], b"22C").unwrap();
+        {
+            let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+            fw.process_packet(&mut dbuf[..dn], 1, &mut faces);
+        }
+
+        // The matching Data satisfies the PIT entry via PitStore::satisfy: the
+        // entry is consumed and the Data is sent back to the recorded
+        // downstream face (face 0).
+        assert_eq!(fw.pit.len(), 0, "PIT entry must be consumed");
+        assert_eq!(face0.sent.len(), 1, "Data must reach the downstream face");
+        // face 1 holds the earlier forwarded Interest (it is the nexthop), not
+        // the Data.
+        assert_eq!(face1.sent.len(), 1);
+    }
+
+    #[test]
+    fn unknown_packet_type_dropped_silently() {
+        let mut fw = make_forwarder();
+        let mut face0 = MockFace::new(0);
+        let mut face1 = MockFace::new(1);
+        let mut garbage = [0xFFu8, 0x01, 0x00];
+        let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+        fw.process_packet(&mut garbage, 0, &mut faces);
+    }
+
+    #[cfg(feature = "cs")]
+    mod cs {
+        use super::*;
+        use crate::cs::ContentStore;
+        use crate::pit::hash_name;
+
+        fn fib_ndn() -> Fib<4> {
+            let mut fib = Fib::<4>::new();
+            fib.add(FibEntry {
+                prefix_hash: prefix_hash(&[b"ndn"]),
+                prefix_len: 1,
+                nexthop: 1,
+                cost: 0,
+            });
+            fib
+        }
+
+        #[test]
+        fn solicited_data_admitted_to_cache() {
+            let mut fw =
+                Forwarder::<16, 4, NoOpClock, _>::with_cs(fib_ndn(), NoOpClock, ContentStore::<4, 256>::new());
+            let mut face0 = MockFace::new(0);
+            let mut face1 = MockFace::new(1);
+
+            let mut ibuf = [0u8; 256];
+            let n = encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
+            let mut dbuf = [0u8; 256];
+            let dn = encode_data(&mut dbuf, &[b"ndn", b"sensor"], b"22C").unwrap();
+            {
+                let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+                fw.process_packet(&mut ibuf[..n], 0, &mut faces);
+                fw.process_packet(&mut dbuf[..dn], 1, &mut faces);
+            }
+
+            assert_eq!(fw.pit.len(), 0, "PIT consumed");
+            assert_eq!(fw.cs.len(), 1, "solicited Data must be admitted to the CS");
+        }
+
+        #[test]
+        fn interest_served_from_cache() {
+            // Pre-seed the CS with a fresh Data for /ndn/sensor.
+            let mut store = ContentStore::<4, 256>::new();
+            let mut dbuf = [0u8; 256];
+            let dn = encode_data(&mut dbuf, &[b"ndn", b"sensor"], b"22C").unwrap();
+            store.insert(hash_name(&[b"ndn", b"sensor"]), &dbuf[..dn], 10_000, 0);
+
+            let mut fw = Forwarder::<16, 4, NoOpClock, _>::with_cs(fib_ndn(), NoOpClock, store);
+            let mut face0 = MockFace::new(0);
+            let mut face1 = MockFace::new(1);
+
+            let mut ibuf = [0u8; 256];
+            let n = encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
+            {
+                let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+                fw.process_packet(&mut ibuf[..n], 0, &mut faces);
+            }
+
+            // Served from cache to the requester (face 0); not forwarded to the
+            // FIB nexthop (face 1), and no PIT entry created.
+            assert_eq!(face0.sent.len(), 1, "cached Data returned to requester");
+            assert_eq!(face0.sent[0].as_slice(), &dbuf[..dn]);
+            assert_eq!(face1.sent.len(), 0, "must not forward on a cache hit");
+            assert_eq!(fw.pit.len(), 0, "no PIT entry on a cache hit");
+        }
+    }
+}
