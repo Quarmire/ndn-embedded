@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(&buf[..n], &pkt[..]);
     }
 
-    /// Regression guard against NDNts / esp8266ndn / ndn-faces UUID drift.
+    /// Regression guard against NDNts / esp8266ndn / ndn-face-native UUID drift.
     #[test]
     fn gatt_uuids_match_ndnts_and_desktop() {
         assert_eq!(BLE_SERVICE_UUID, "099577e3-0788-412a-8824-395084d97391");
