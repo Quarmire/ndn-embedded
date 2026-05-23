@@ -23,6 +23,7 @@ alloc    = ["dep:hashbrown"]  # heap allocator present
 cs       = []                 # enable content store
 ipc      = []                 # app-to-forwarder SPSC queues
 sched    = []                 # scheduled forwards (ForwardAction::After) + overhear suppression
+crypto   = ["dep:ndn-crypto-core"]  # Ed25519 sign/verify of Data via the shared no_std core
 mgmt     = ["alloc"]         # read-only NFD ForwarderStatus dataset (/localhost/nfd/status/general)
 ble      = []                 # BLE GATT face (BlePlatform trait + EmbeddedBleFace)
 ## `ChannelBlePlatform` — a `BlePlatform` backed by a pair of embassy
@@ -43,6 +44,9 @@ nb         = { workspace = true }
 bytes      = { workspace = true }
 hashbrown  = { version = "0.15", optional = true, default-features = false }
 embassy-sync = { version = "0.7", optional = true, default-features = false }
+# Shared no_std security core (Ed25519 sign/verify of Data); deterministic
+# signing -> no entropy dependency on a sensor.
+ndn-crypto-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Host-side tests have full std available via cfg(test)

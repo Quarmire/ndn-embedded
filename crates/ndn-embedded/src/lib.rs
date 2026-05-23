@@ -44,6 +44,12 @@ pub mod ipc;
 #[cfg(feature = "mgmt")]
 pub mod mgmt;
 
+/// Ed25519 Data sign/verify, re-exported from the shared no_std `ndn-crypto-core`
+/// (feature `crypto`). Embedded does not re-implement the signed-Data wire — it
+/// uses the same core as the native engine.
+#[cfg(feature = "crypto")]
+pub use ndn_crypto_core as crypto;
+
 #[cfg(feature = "ble")]
 pub mod ble;
 
