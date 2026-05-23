@@ -29,6 +29,7 @@
 extern crate alloc;
 
 pub mod clock;
+pub mod endpoint;
 pub mod face;
 pub mod fib;
 pub mod forwarder;
@@ -58,6 +59,7 @@ pub mod cobs;
 #[cfg(feature = "ble")]
 pub use ble::{BlePlatform, EmbeddedBleFace};
 pub use clock::{Clock, FnClock, NoOpClock};
+pub use endpoint::{Consumer, EndpointError, Producer};
 pub use face::{ErasedFace, Face, FaceId};
 pub use fib::{Fib, FibEntry};
 pub use forwarder::Forwarder;
