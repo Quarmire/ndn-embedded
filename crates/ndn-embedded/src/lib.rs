@@ -41,6 +41,9 @@ pub mod cs;
 #[cfg(feature = "ipc")]
 pub mod ipc;
 
+#[cfg(feature = "mgmt")]
+pub mod mgmt;
+
 #[cfg(feature = "ble")]
 pub mod ble;
 

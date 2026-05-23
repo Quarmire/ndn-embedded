@@ -22,6 +22,7 @@ default  = []
 alloc    = ["dep:hashbrown"]  # heap allocator present
 cs       = []                 # enable content store
 ipc      = []                 # app-to-forwarder SPSC queues
+mgmt     = ["alloc"]         # read-only NFD ForwarderStatus dataset (/localhost/nfd/status/general)
 ble      = []                 # BLE GATT face (BlePlatform trait + EmbeddedBleFace)
 ## `ChannelBlePlatform` — a `BlePlatform` backed by a pair of embassy
 ## channels, for bridging an async GATT server (e.g. trouble-host) to the
@@ -35,6 +36,7 @@ portable-atomic = ["ndn-packet/portable-atomic", "bytes/extra-platforms"]
 ndn-tlv    = { workspace = true }
 ndn-packet = { workspace = true }
 ndn-fwd-core = { workspace = true }
+ndn-mgmt-wire = { workspace = true }
 heapless   = { workspace = true }
 nb         = { workspace = true }
 bytes      = { workspace = true }

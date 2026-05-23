@@ -108,6 +108,25 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             .collect();
         let now_ms = self.clock.now_ms();
 
+        // Local management query: answer /localhost/nfd/status/general from the
+        // live table counts and stop. (Feature `mgmt`; no-op otherwise.)
+        #[cfg(feature = "mgmt")]
+        if crate::mgmt::is_status_general(components.as_slice()) {
+            let mut resp = [0u8; 256];
+            if let Some(n) = crate::mgmt::build_status_general(
+                &mut resp,
+                components.as_slice(),
+                now_ms,
+                self.fib.len(),
+                self.pit.len(),
+                self.cs.len(),
+            ) && let Some(face) = faces.iter_mut().find(|f| f.face_id() == incoming_face)
+            {
+                let _ = face.send(&resp[..n]);
+            }
+            return;
+        }
+
         // Content Store hit: serve the cached Data straight back to the
         // requester and stop — no forwarding, no PIT entry. (No-op with NoCs.)
         if let Some(cached) = self.cs.lookup(components.as_slice(), now_ms) {
