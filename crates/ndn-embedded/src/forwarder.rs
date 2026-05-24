@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use ndn_fwd_core::pipeline::{ForwardAction, InterestDecision};
 use ndn_fwd_core::store::{CsStore, NoCs, PitStore};
-use ndn_fwd_core::strategy::{BestRoute, Strategy};
+use ndn_fwd_core::strategy::{BestRoute, DecideCtx, Strategy};
 use ndn_packet::{Data, Interest, lp::LpPacket};
 use ndn_signals_core::NoSignals;
 
@@ -227,7 +227,14 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
         let mut actions: heapless::Vec<ForwardAction<FaceId>, 4> = heapless::Vec::new();
         // The built-in forwarder is signal-agnostic (BestRoute ignores the
         // view); measured strategies read a real store via the same seam.
-        BestRoute.decide(&[nexthop], incoming_face, &NoSignals, &mut |a| {
+        let decide_ctx = DecideCtx {
+            components: components.as_slice(),
+            nexthops: &[nexthop],
+            incoming: incoming_face,
+            now_ms,
+            signals: &NoSignals,
+        };
+        BestRoute.decide(&decide_ctx, &mut |a| {
             let _ = actions.push(a);
         });
         self.enact(&actions, raw, name_hash, faces, now_ms);
