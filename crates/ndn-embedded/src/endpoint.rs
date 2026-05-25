@@ -201,7 +201,7 @@ impl<F: Face, const MTU: usize> Consumer<'_, F, MTU> {
     }
 }
 
-// --- wire helpers (local varint; no ndn-tlv dependency on the floor) ---------
+// wire helpers: local varint, no ndn-tlv dependency on the floor
 
 fn put(buf: &mut [u8], pos: usize, d: &[u8]) -> Option<usize> {
     let end = pos.checked_add(d.len())?;
