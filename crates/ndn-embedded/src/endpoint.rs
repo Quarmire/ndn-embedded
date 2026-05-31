@@ -72,7 +72,10 @@ impl<'f, F: Face, const MTU: usize> Consumer<'f, F, MTU> {
     pub fn fetch(&mut self, name: &str) -> nb::Result<&[u8], EndpointError<F::Error>> {
         if self.expect.is_none() {
             // Linear-congruential step — deterministic, no entropy dependency.
-            self.nonce = self.nonce.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            self.nonce = self
+                .nonce
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
             let n = wire::encode_interest_name(&mut self.buf, name, self.nonce, 4000, false, false)
                 .ok_or(nb::Error::Other(EndpointError::Encode))?;
             let want = {
@@ -160,8 +163,8 @@ impl<'f, 'p, F: Face, const MTU: usize> Producer<'f, 'p, F, MTU> {
         // Component-boundary prefix test: byte-prefix over length-delimited
         // component TLVs == component-sequence prefix.
         let mut pfx = [0u8; 64];
-        let plen =
-            encode_components(&mut pfx, self.prefix).ok_or(nb::Error::Other(EndpointError::Encode))?;
+        let plen = encode_components(&mut pfx, self.prefix)
+            .ok_or(nb::Error::Other(EndpointError::Encode))?;
         if !comps.starts_with(&pfx[..plen]) {
             return Err(nb::Error::WouldBlock);
         }
@@ -179,8 +182,9 @@ impl<'f, 'p, F: Face, const MTU: usize> Producer<'f, 'p, F, MTU> {
             return Err(nb::Error::WouldBlock); // declined
         };
 
-        let dn = encode_data_from_name_value(&mut self.buf, &name_val[..name_len], &content[..clen])
-            .ok_or(nb::Error::Other(EndpointError::Encode))?;
+        let dn =
+            encode_data_from_name_value(&mut self.buf, &name_val[..name_len], &content[..clen])
+                .ok_or(nb::Error::Other(EndpointError::Encode))?;
         match self.face.send(&self.buf[..dn]) {
             Ok(()) => Ok(()),
             Err(nb::Error::WouldBlock) => Err(nb::Error::WouldBlock),
@@ -220,7 +224,11 @@ fn write_var(buf: &mut [u8], pos: usize, val: u64) -> Option<usize> {
         put(buf, pos, &[0xFE, b[0], b[1], b[2], b[3]])
     } else {
         let b = val.to_be_bytes();
-        put(buf, pos, &[0xFF, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        put(
+            buf,
+            pos,
+            &[0xFF, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]],
+        )
     }
 }
 
@@ -347,16 +355,23 @@ mod tests {
         let mut c: Consumer<_> = Consumer::new(&mut face, 0xC0FFEE);
 
         // First call sends the Interest and yields WouldBlock.
-        assert!(matches!(c.fetch("/ndn/sensor/temp"), Err(nb::Error::WouldBlock)));
+        assert!(matches!(
+            c.fetch("/ndn/sensor/temp"),
+            Err(nb::Error::WouldBlock)
+        ));
         assert_eq!(c.face.outbox.len(), 1, "Interest was transmitted");
-        let interest = Interest::decode(Bytes::copy_from_slice(&c.face.outbox[0])).expect("interest");
+        let interest =
+            Interest::decode(Bytes::copy_from_slice(&c.face.outbox[0])).expect("interest");
         assert_eq!(interest.name.len(), 3);
 
         // A Data for the *wrong* name is ignored.
         let mut wrong = [0u8; 128];
         let wn = wire::encode_data_name(&mut wrong, "/ndn/sensor/humidity", b"50%").unwrap();
         c.face.deliver(&wrong[..wn]);
-        assert!(matches!(c.fetch("/ndn/sensor/temp"), Err(nb::Error::WouldBlock)));
+        assert!(matches!(
+            c.fetch("/ndn/sensor/temp"),
+            Err(nb::Error::WouldBlock)
+        ));
 
         // The matching Data resolves the fetch.
         let mut right = [0u8; 128];

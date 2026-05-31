@@ -100,7 +100,11 @@ impl<const N: usize> ndn_fwd_core::store::PitStore for Pit<N> {
         });
     }
 
-    fn satisfy(&mut self, components: &[&[u8]], mut send_to: impl FnMut(crate::face::FaceId)) -> bool {
+    fn satisfy(
+        &mut self,
+        components: &[&[u8]],
+        mut send_to: impl FnMut(crate::face::FaceId),
+    ) -> bool {
         match self.remove(hash_name(components)) {
             Some(entry) => {
                 send_to(entry.incoming_face);

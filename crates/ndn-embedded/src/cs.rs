@@ -114,7 +114,12 @@ impl<const N: usize, const MAX_LEN: usize> ndn_fwd_core::store::CsStore
     }
 
     fn admit(&mut self, components: &[&[u8]], wire: &[u8], freshness_ms: u32, now_ms: u32) {
-        self.insert(crate::pit::hash_name(components), wire, freshness_ms, now_ms);
+        self.insert(
+            crate::pit::hash_name(components),
+            wire,
+            freshness_ms,
+            now_ms,
+        );
     }
 
     fn len(&self) -> usize {

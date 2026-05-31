@@ -15,12 +15,19 @@ fn status_general_response_is_spec_general_status() {
     assert!(mgmt::is_status_general(&name));
 
     let mut out = [0u8; 256];
-    let n = mgmt::build_status_general(&mut out, &name, 1234, /*fib*/ 3, /*pit*/ 1, /*cs*/ 2)
-        .expect("encode status/general");
+    let n = mgmt::build_status_general(
+        &mut out, &name, 1234, /*fib*/ 3, /*pit*/ 1, /*cs*/ 2,
+    )
+    .expect("encode status/general");
 
     // It's a valid Data named after the query…
     let data = Data::decode(Bytes::copy_from_slice(&out[..n])).expect("decode Data");
-    let comps: Vec<&[u8]> = data.name.components().iter().map(|c| c.value.as_ref()).collect();
+    let comps: Vec<&[u8]> = data
+        .name
+        .components()
+        .iter()
+        .map(|c| c.value.as_ref())
+        .collect();
     assert_eq!(comps, name);
 
     // …whose Content is the spec GeneralStatus dataset.
@@ -35,6 +42,11 @@ fn status_general_response_is_spec_general_status() {
 
 #[test]
 fn non_status_names_are_not_status_general() {
-    assert!(!mgmt::is_status_general(&[b"localhost", b"nfd", b"faces", b"list"]));
+    assert!(!mgmt::is_status_general(&[
+        b"localhost",
+        b"nfd",
+        b"faces",
+        b"list"
+    ]));
     assert!(!mgmt::is_status_general(&[b"ndn", b"sensor"]));
 }

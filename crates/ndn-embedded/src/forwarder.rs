@@ -199,7 +199,11 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
             incoming_face,
         );
 
-        let InterestDecision::Forward { nexthop, decrement_hop_limit } = decision else {
+        let InterestDecision::Forward {
+            nexthop,
+            decrement_hop_limit,
+        } = decision
+        else {
             return;
         };
 
@@ -212,8 +216,13 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
 
         // PIT insert goes through the storage trait, keyed by the same
         // component slices used for the FIB lookup.
-        self.pit
-            .record_pending(components.as_slice(), incoming_face, nonce, lifetime_ms, now_ms);
+        self.pit.record_pending(
+            components.as_slice(),
+            incoming_face,
+            nonce,
+            lifetime_ms,
+            now_ms,
+        );
 
         if decrement_hop_limit {
             let _ = ndn_packet::interest::decrement_hop_limit_in_place(raw);
@@ -276,7 +285,12 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
         if self.pending.is_full() {
             let _ = self.pending.remove(0);
         }
-        let _ = self.pending.push(PendingForward { fire_ms, face, name_hash, wire: buf });
+        let _ = self.pending.push(PendingForward {
+            fire_ms,
+            face,
+            name_hash,
+            wire: buf,
+        });
     }
 
     /// Cancel any scheduled forward for `name_hash` — the suppression mechanic
@@ -578,13 +592,17 @@ mod tests {
 
         #[test]
         fn solicited_data_admitted_to_cache() {
-            let mut fw =
-                Forwarder::<16, 4, NoOpClock, _>::with_cs(fib_ndn(), NoOpClock, ContentStore::<4, 256>::new());
+            let mut fw = Forwarder::<16, 4, NoOpClock, _>::with_cs(
+                fib_ndn(),
+                NoOpClock,
+                ContentStore::<4, 256>::new(),
+            );
             let mut face0 = MockFace::new(0);
             let mut face1 = MockFace::new(1);
 
             let mut ibuf = [0u8; 256];
-            let n = encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
+            let n =
+                encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
             let mut dbuf = [0u8; 256];
             let dn = encode_data(&mut dbuf, &[b"ndn", b"sensor"], b"22C").unwrap();
             {
@@ -610,7 +628,8 @@ mod tests {
             let mut face1 = MockFace::new(1);
 
             let mut ibuf = [0u8; 256];
-            let n = encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
+            let n =
+                encode_interest(&mut ibuf, &[b"ndn", b"sensor"], 7, 4000, false, false).unwrap();
             {
                 let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
                 fw.process_packet(&mut ibuf[..n], 0, &mut faces);
@@ -662,7 +681,13 @@ mod tests {
             let mut f1 = MockFace::new(1);
             {
                 let mut faces: [&mut dyn ErasedFace; 1] = [&mut f1];
-                fw.enact(&[ForwardAction::After(1, 100)], b"deferred", 0x11, &mut faces, 0);
+                fw.enact(
+                    &[ForwardAction::After(1, 100)],
+                    b"deferred",
+                    0x11,
+                    &mut faces,
+                    0,
+                );
                 assert_eq!(fw.pending.len(), 1, "scheduled, not yet sent");
                 fw.run_one_tick(&mut faces); // now=0 — not due
                 assert_eq!(fw.pending.len(), 1, "still pending before the delay");
@@ -681,7 +706,13 @@ mod tests {
             let mut f1 = MockFace::new(1);
             {
                 let mut faces: [&mut dyn ErasedFace; 1] = [&mut f1];
-                fw.enact(&[ForwardAction::After(1, 100)], b"deferred", 0x22, &mut faces, 0);
+                fw.enact(
+                    &[ForwardAction::After(1, 100)],
+                    b"deferred",
+                    0x22,
+                    &mut faces,
+                    0,
+                );
                 assert_eq!(fw.pending.len(), 1);
                 assert!(fw.overhear(0x22), "overhear cancels the pending forward");
                 assert_eq!(fw.pending.len(), 0);

@@ -238,7 +238,10 @@ impl<const N: usize> BleFragment<N> {
         }
         let mut buf = [0u8; N];
         buf[..src.len()].copy_from_slice(src);
-        Some(Self { buf, len: src.len() })
+        Some(Self {
+            buf,
+            len: src.len(),
+        })
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -495,7 +498,10 @@ mod tests {
         assert_eq!(BLE_TX_CHAR_UUID_BYTES, parse(BLE_TX_CHAR_UUID));
         assert_eq!(BLE_RX_CHAR_UUID_BYTES, parse(BLE_RX_CHAR_UUID));
         // le() is an involution.
-        assert_eq!(uuid_le(uuid_le(BLE_SERVICE_UUID_BYTES)), BLE_SERVICE_UUID_BYTES);
+        assert_eq!(
+            uuid_le(uuid_le(BLE_SERVICE_UUID_BYTES)),
+            BLE_SERVICE_UUID_BYTES
+        );
         // and actually reverses.
         let mut manual = BLE_SERVICE_UUID_BYTES;
         manual.reverse();

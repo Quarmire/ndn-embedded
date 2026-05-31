@@ -16,7 +16,10 @@ use ndn_store::fib::{Fib as NativeFib, FibEntry as NativeFibEntry, FibNexthop};
 
 /// `/a/b` → `["a", "b"]`, skipping empty segments.
 fn components(name: &str) -> Vec<&[u8]> {
-    name.split('/').filter(|s| !s.is_empty()).map(str::as_bytes).collect()
+    name.split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::as_bytes)
+        .collect()
 }
 
 fn native_name(name: &str) -> Name {
@@ -43,7 +46,11 @@ fn conformance_lpm_constrained_table() {
 
     for case in LPM_CASES {
         let got = fib.lookup(&components(case.name)).map(u32::from);
-        assert_eq!(got, case.expect, "constrained FIB disagreed on {}", case.name);
+        assert_eq!(
+            got, case.expect,
+            "constrained FIB disagreed on {}",
+            case.name
+        );
     }
 }
 
@@ -55,12 +62,17 @@ fn conformance_lpm_native_trie() {
     for route in LPM_ROUTES {
         fib.insert(
             &native_name(route.prefix),
-            NativeFibEntry::new(vec![FibNexthop { face_id: route.nexthop, cost: 0 }]),
+            NativeFibEntry::new(vec![FibNexthop {
+                face_id: route.nexthop,
+                cost: 0,
+            }]),
         );
     }
 
     for case in LPM_CASES {
-        let got = fib.lpm(&native_name(case.name)).map(|e| e.nexthops[0].face_id);
+        let got = fib
+            .lpm(&native_name(case.name))
+            .map(|e| e.nexthops[0].face_id);
         assert_eq!(got, case.expect, "native trie disagreed on {}", case.name);
     }
 }

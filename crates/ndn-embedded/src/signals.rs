@@ -56,13 +56,21 @@ fn upsert<const N: usize, V: Copy>(vec: &mut Vec<(FaceId, V), N>, face: FaceId, 
 
 impl<const N: usize> SignalView<FaceId> for SignalTable<N> {
     fn link(&self, face: FaceId) -> Option<LinkSignals> {
-        self.link.borrow().iter().find(|(f, _)| *f == face).map(|(_, v)| *v)
+        self.link
+            .borrow()
+            .iter()
+            .find(|(f, _)| *f == face)
+            .map(|(_, v)| *v)
     }
     fn node(&self) -> NodeSignals {
         *self.node.borrow()
     }
     fn neighbor(&self, face: FaceId) -> Option<NodeSignals> {
-        self.neighbor.borrow().iter().find(|(f, _)| *f == face).map(|(_, v)| *v)
+        self.neighbor
+            .borrow()
+            .iter()
+            .find(|(f, _)| *f == face)
+            .map(|(_, v)| *v)
     }
 }
 
@@ -86,12 +94,27 @@ mod tests {
     fn heapless_store_round_trips() {
         let t = SignalTable::<4>::new();
         assert_eq!(t.link(1), None);
-        t.set_link(1, LinkSignals { rssi_dbm: Some(-60), ..Default::default() });
-        t.set_link(1, LinkSignals { rssi_dbm: Some(-58), ..Default::default() }); // upsert
+        t.set_link(
+            1,
+            LinkSignals {
+                rssi_dbm: Some(-60),
+                ..Default::default()
+            },
+        );
+        t.set_link(
+            1,
+            LinkSignals {
+                rssi_dbm: Some(-58),
+                ..Default::default()
+            },
+        ); // upsert
         assert_eq!(t.link(1).and_then(|l| l.rssi_dbm), Some(-58));
         assert_eq!(t.link(2), None);
 
-        t.set_node(NodeSignals { battery_pct: Some(80), ..Default::default() });
+        t.set_node(NodeSignals {
+            battery_pct: Some(80),
+            ..Default::default()
+        });
         assert_eq!(t.node().battery_pct, Some(80));
     }
 }
