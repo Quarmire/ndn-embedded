@@ -15,13 +15,13 @@ name = "ndn-rs"
 
 [workspace.dependencies]
 # NDN workspace crates — grouped by subdirectory layer
-ndn-tlv       = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1", default-features = false }
-ndn-packet    = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1", default-features = false }
-ndn-fwd-core  = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1", default-features = false }
-ndn-crypto-core = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1" }
-ndn-signals-core = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1", default-features = false }
-ndn-mgmt-wire = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1" }
-ndn-store     = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1" }
+ndn-tlv       = { path = "../ndn-rs/crates/core/ndn-tlv", default-features = false }
+ndn-packet    = { path = "../ndn-rs/crates/core/ndn-packet", default-features = false }
+ndn-fwd-core  = { path = "../ndn-rs/crates/forwarding/ndn-fwd-core", default-features = false }
+ndn-crypto-core = { path = "../ndn-rs/crates/core/ndn-crypto-core" }
+ndn-signals-core = { path = "../ndn-rs/crates/core/ndn-signals-core", default-features = false }
+ndn-mgmt-wire = { path = "../ndn-rs/crates/core/ndn-mgmt-wire" }
+ndn-store     = { path = "../ndn-rs/crates/forwarding/ndn-store" }
 
 # Core async runtime — individual crates enable only the features they need
 tokio      = { version = "1", default-features = false }
