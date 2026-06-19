@@ -36,8 +36,8 @@ esp32s3 = [
 
 [dependencies]
 ndn-embedded = { path = "../../../crates/ndn-embedded", features = ["ble", "alloc", "embassy"] }
-ndn-tlv      = { path = "../../../../ndn-rs/crates/core/ndn-tlv", default-features = false }
-ndn-packet   = { path = "../../../../ndn-rs/crates/core/ndn-packet", default-features = false }
+ndn-tlv      = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1", default-features = false }
+ndn-packet   = { git = "https://github.com/Quarmire/ndn-rs", tag = "v0.1.0-alpha.1", default-features = false }
 
 # esp-rs ecosystem — current published releases, mutually compatible with no
 # [patch] override. Chip feature comes from this crate's esp32c3/esp32s3
