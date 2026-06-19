@@ -1,0 +1,53 @@
+name: CI — ndn-embedded
+
+# Depends on ndn-rs (no_std core chain) via ../ path deps → sibling checkout.
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "examples/**", "Cargo.toml", ".github/workflows/embedded.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["crates/**", "examples/**", "Cargo.toml", ".github/workflows/embedded.yml"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  no-std-check:
+    name: no_std cross-compile (Cortex-M4F + riscv32imc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ndn-embedded }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: main, path: ndn-rs }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "thumbv7em-none-eabihf, riscv32imc-unknown-none-elf" }
+      - name: Check ndn-embedded (Cortex-M4F)
+        working-directory: ndn-embedded
+        run: |
+          cargo check -p ndn-embedded --target thumbv7em-none-eabihf
+          cargo check -p ndn-embedded --features alloc --target thumbv7em-none-eabihf
+          cargo check -p ndn-embedded --features cs    --target thumbv7em-none-eabihf
+      - name: Check ndn-embedded (riscv32imc, no-CAS)
+        working-directory: ndn-embedded
+        env:
+          RUSTFLAGS: --cfg=portable_atomic_unsafe_assume_single_core
+        run: cargo check -p ndn-embedded --features portable-atomic --target riscv32imc-unknown-none-elf
+
+  embedded-tests:
+    name: ndn-embedded host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: ndn-embedded }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/ndn-rs", ref: main, path: ndn-rs }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        working-directory: ndn-embedded
+        run: |
+          cargo test -p ndn-embedded
+          cargo test -p ndn-embedded --features cs
