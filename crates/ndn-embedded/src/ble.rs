@@ -1,9 +1,19 @@
-//! BLE face implementing the NDNts `@ndn/web-bluetooth-transport` GATT
-//! framing on top of a platform-neutral [`BlePlatform`] trait. Interops
-//! with NDNts (Web Bluetooth), ndn-rs desktop, and esp8266ndn
-//! `BleServerTransport`.
+//! BLE face over a platform-neutral [`BlePlatform`] trait, speaking one of two
+//! wire framings selected per face (see [`BleFraming`]):
+//!
+//! - [`BleFraming::Ndnts`] (crate default) — the NDNts
+//!   `@ndn/web-bluetooth-transport` 1-byte fragmentation header. Interops with
+//!   NDNts (Web Bluetooth) and esp8266ndn `BleServerTransport`.
+//! - [`BleFraming::Ndnlpv2`] — one NDNLPv2 `LpPacket` (TLV `0x64`) per ATT
+//!   write, matching the native ndn-rs BLE faces (`ndn-face-bluetooth` /
+//!   `ndn-ble-framing`). This is what lets an ESP32 running this face exchange
+//!   packets with an ndn-rs desktop BLE central over the shared GATT profile.
+//!
+//! Both framings share the GATT service / characteristic UUIDs below.
 
+use bytes::Bytes;
 use heapless::Vec;
+use ndn_packet::lp::{LpPacket, encode_lp_packet};
 
 use crate::face::{Face, FaceId};
 
@@ -59,23 +69,63 @@ pub trait BlePlatform {
     fn try_send_fragment(&mut self, fragment: &[u8]) -> nb::Result<(), Self::Error>;
 }
 
+/// Wire framing carried over the shared GATT characteristics. Selected per
+/// face; the two are incompatible on the wire, so both peers must agree.
+///
+/// Mirrors `ndn_ble_framing::BleFraming` on the native side, but the crate
+/// default here is [`Ndnts`](BleFraming::Ndnts) — the framing this face has
+/// always spoken — so existing call sites keep their behavior unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BleFraming {
+    /// NDNts / esp8266ndn 1-byte fragmentation header (first fragment
+    /// `0x80 | seq`, continuations `seq & 0x7F`, unfragmented packets bare).
+    /// Fits a legacy 31-byte advertisement; interops with browsers.
+    #[default]
+    Ndnts,
+    /// ndn-rs native NDNLPv2: one `LpPacket` (TLV `0x64`) per ATT write,
+    /// wire-compatible with the native `ndn-face-bluetooth` central.
+    Ndnlpv2,
+}
+
 /// `PKT` is the max reassembled NDN packet; `FRAG` is the per-call stack
 /// scratch (defaults match the maximum ATT MTU).
 pub struct EmbeddedBleFace<B: BlePlatform, const PKT: usize = 1024, const FRAG: usize = 512> {
     id: FaceId,
     platform: B,
+    framing: BleFraming,
     asm_buf: Vec<u8, PKT>,
     asm_active: bool,
 }
 
 impl<B: BlePlatform, const PKT: usize, const FRAG: usize> EmbeddedBleFace<B, PKT, FRAG> {
+    /// New face speaking the crate-default [`BleFraming::Ndnts`] framing.
+    /// Behavior-preserving for all existing call sites.
     pub fn new(id: FaceId, platform: B) -> Self {
+        Self::with_framing(id, platform, BleFraming::Ndnts)
+    }
+
+    /// New face speaking [`BleFraming::Ndnlpv2`], for interop with the native
+    /// ndn-rs BLE central. Note: NDNLPv2 mode routes packets through the shared
+    /// `ndn_packet` LP codec, which allocates, so this mode requires a global
+    /// allocator (the `Ndnts` default stays allocation-free).
+    pub fn new_ndnlpv2(id: FaceId, platform: B) -> Self {
+        Self::with_framing(id, platform, BleFraming::Ndnlpv2)
+    }
+
+    /// New face with an explicit [`BleFraming`].
+    pub fn with_framing(id: FaceId, platform: B, framing: BleFraming) -> Self {
         Self {
             id,
             platform,
+            framing,
             asm_buf: Vec::new(),
             asm_active: false,
         }
+    }
+
+    /// The wire framing this face speaks.
+    pub fn framing(&self) -> BleFraming {
+        self.framing
     }
 
     pub fn platform(&self) -> &B {
@@ -89,19 +139,9 @@ impl<B: BlePlatform, const PKT: usize, const FRAG: usize> EmbeddedBleFace<B, PKT
     fn check_complete(&self) -> Option<usize> {
         tlv_packet_end(&self.asm_buf)
     }
-}
 
-impl<B: BlePlatform, const PKT: usize, const FRAG: usize> Face for EmbeddedBleFace<B, PKT, FRAG> {
-    type Error = B::Error;
-
-    fn recv(&mut self, buf: &mut [u8]) -> nb::Result<usize, Self::Error> {
-        let mut tmp = [0u8; FRAG];
-        let n = self.platform.try_recv_fragment(&mut tmp)?;
-        if n == 0 {
-            return Err(nb::Error::WouldBlock);
-        }
-        let frag = &tmp[..n];
-
+    /// NDNts 1-byte-header receive path (reassembly into `asm_buf`).
+    fn recv_ndnts(&mut self, frag: &[u8], buf: &mut [u8]) -> nb::Result<usize, B::Error> {
         // NDNts framing: high bit of the leading byte marks a first fragment.
         let first_byte = frag[0];
         if first_byte & 0x80 != 0 {
@@ -139,10 +179,32 @@ impl<B: BlePlatform, const PKT: usize, const FRAG: usize> Face for EmbeddedBleFa
         }
     }
 
-    fn send(&mut self, buf: &[u8]) -> nb::Result<(), Self::Error> {
-        if !self.platform.is_subscribed() {
-            return Ok(());
+    /// NDNLPv2 receive path: each ATT write is one `LpPacket`. Decode it with
+    /// the shared `ndn_packet` LP codec (never hand-rolled) and hand the caller
+    /// the bare network-layer packet (Interest/Data) it carries, stripping any
+    /// LP headers (PitToken, Nack, …). Frames with no fragment (Ack/Nack-only)
+    /// and multi-fragment frames yield nothing — the latter would need the
+    /// std-only `ndn_packet::fragment::ReassemblyBuffer`, which is unavailable
+    /// no_std; see the module-level note on the fragmentation gap.
+    fn recv_ndnlpv2(frag: &[u8], buf: &mut [u8]) -> nb::Result<usize, B::Error> {
+        let lp = match LpPacket::decode(Bytes::copy_from_slice(frag)) {
+            Ok(lp) => lp,
+            Err(_) => return Err(nb::Error::WouldBlock),
+        };
+        if lp.is_fragmented() {
+            return Err(nb::Error::WouldBlock);
         }
+        match lp.fragment {
+            Some(inner) if inner.len() <= buf.len() => {
+                buf[..inner.len()].copy_from_slice(&inner);
+                Ok(inner.len())
+            }
+            _ => Err(nb::Error::WouldBlock),
+        }
+    }
+
+    /// NDNts 1-byte-header send path (fragments with a per-fragment seq byte).
+    fn send_ndnts(&mut self, buf: &[u8]) -> nb::Result<(), B::Error> {
         let max_payload = self.platform.max_payload();
         if max_payload == 0 {
             return Err(nb::Error::WouldBlock);
@@ -175,6 +237,52 @@ impl<B: BlePlatform, const PKT: usize, const FRAG: usize> Face for EmbeddedBleFa
             offset = end;
         }
         Ok(())
+    }
+
+    /// NDNLPv2 send path: wrap the bare Interest/Data in one `LpPacket` via the
+    /// shared `encode_lp_packet` (already-LP input passes through unchanged) and
+    /// emit it in a single ATT write. A wrap larger than the negotiated MTU
+    /// would need LP-layer fragmentation (the std-only `fragment_packet`),
+    /// unavailable no_std, so it is dropped (returns `Ok`, matching the
+    /// contract's "send may drop") rather than emitting an incompatible frame.
+    fn send_ndnlpv2(&mut self, buf: &[u8]) -> nb::Result<(), B::Error> {
+        let max_payload = self.platform.max_payload();
+        if max_payload == 0 {
+            return Err(nb::Error::WouldBlock);
+        }
+        let lp = encode_lp_packet(buf);
+        if lp.len() > max_payload {
+            return Ok(());
+        }
+        self.platform.try_send_fragment(&lp)
+    }
+}
+
+impl<B: BlePlatform, const PKT: usize, const FRAG: usize> Face for EmbeddedBleFace<B, PKT, FRAG> {
+    type Error = B::Error;
+
+    fn recv(&mut self, buf: &mut [u8]) -> nb::Result<usize, Self::Error> {
+        let mut tmp = [0u8; FRAG];
+        let n = self.platform.try_recv_fragment(&mut tmp)?;
+        if n == 0 {
+            return Err(nb::Error::WouldBlock);
+        }
+        let frag = &tmp[..n];
+
+        match self.framing {
+            BleFraming::Ndnts => self.recv_ndnts(frag, buf),
+            BleFraming::Ndnlpv2 => Self::recv_ndnlpv2(frag, buf),
+        }
+    }
+
+    fn send(&mut self, buf: &[u8]) -> nb::Result<(), Self::Error> {
+        if !self.platform.is_subscribed() {
+            return Ok(());
+        }
+        match self.framing {
+            BleFraming::Ndnts => self.send_ndnts(buf),
+            BleFraming::Ndnlpv2 => self.send_ndnlpv2(buf),
+        }
     }
 
     fn face_id(&self) -> FaceId {
@@ -515,5 +623,114 @@ mod tests {
         assert_eq!(f.as_slice(), &[1, 2, 3]);
         assert!(BleFragment::<2>::from_slice(&[1, 2, 3]).is_none());
         assert!(BleFragment::<8>::new().is_empty());
+    }
+
+    // --- NDNLPv2 framing mode (interop with the native ndn-rs BLE central) ---
+
+    use ndn_packet::encode::encode_interest;
+    use ndn_packet::lp::{encode_lp_packet, encode_lp_reliable, is_lp_packet};
+    use ndn_packet::{Name, NameComponent};
+
+    fn real_interest(comps: &[&[u8]]) -> bytes::Bytes {
+        let name = Name::from_components(
+            comps
+                .iter()
+                .map(|c| NameComponent::generic(bytes::Bytes::copy_from_slice(c))),
+        );
+        encode_interest(&name, None)
+    }
+
+    /// The crate default stays NDNts — existing call sites are unchanged.
+    #[test]
+    fn new_defaults_to_ndnts_framing() {
+        let face = EmbeddedBleFace::<_, 1024, 512>::new(0, MockBle::new(64));
+        assert_eq!(face.framing(), BleFraming::Ndnts);
+        let face = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(0, MockBle::new(64));
+        assert_eq!(face.framing(), BleFraming::Ndnlpv2);
+    }
+
+    /// Sending in NDNLPv2 mode emits exactly one `LpPacket` (TLV `0x64`) per
+    /// write, decodable by the shared `ndn_packet` LP codec back to the input.
+    #[test]
+    fn ndnlpv2_send_emits_one_lppacket() {
+        let interest = real_interest(&[b"ndn", b"sensor", b"temp"]);
+        let mut face = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(0, MockBle::new(244));
+        face.send(&interest).unwrap();
+
+        let wire = face.platform().tx_log.clone();
+        assert!(is_lp_packet(&wire), "NDNLPv2 send must produce an LpPacket");
+        let lp = LpPacket::decode(bytes::Bytes::copy_from_slice(&wire)).unwrap();
+        assert_eq!(lp.fragment.as_deref(), Some(&interest[..]));
+    }
+
+    /// Full round-trip through two NDNLPv2 faces: encode via `send`, decode via
+    /// `recv`. This is the wire path an ndn-embedded watch and an ndn-rs laptop
+    /// central share.
+    #[test]
+    fn ndnlpv2_send_recv_roundtrip() {
+        let interest = real_interest(&[b"ndn", b"watch", b"ping"]);
+
+        let mut tx = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(0, MockBle::new(244));
+        tx.send(&interest).unwrap();
+        let wire = tx.platform().tx_log.clone();
+
+        let mut rx = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(1, MockBle::new(244));
+        rx.platform_mut().push_fragment(&wire);
+        let mut buf = [0u8; 512];
+        let n = nb::block!(rx.recv(&mut buf)).unwrap();
+        assert_eq!(&buf[..n], &interest[..]);
+    }
+
+    /// A frame produced by the native side's `encode_lp_packet` (what
+    /// `ndn_ble_framing::BleFraming::Ndnlpv2` emits for a sub-MTU packet) is
+    /// unwrapped to the bare network packet on receive — proving the
+    /// laptop → watch direction is wire-compatible.
+    #[test]
+    fn ndnlpv2_recv_accepts_native_frame() {
+        let interest = real_interest(&[b"ndn", b"laptop"]);
+        let native_wire = encode_lp_packet(&interest); // exactly what ndn-rs sends
+
+        let mut rx = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(0, MockBle::new(244));
+        rx.platform_mut().push_fragment(&native_wire);
+        let mut buf = [0u8; 512];
+        let n = nb::block!(rx.recv(&mut buf)).unwrap();
+        assert_eq!(&buf[..n], &interest[..]);
+    }
+
+    /// Reusing `LpPacket::decode` means LP headers (here a reliability
+    /// `TxSequence`) are stripped and only the network packet is delivered —
+    /// something a hand-rolled unwrap would miss.
+    #[test]
+    fn ndnlpv2_recv_strips_lp_headers() {
+        let interest = real_interest(&[b"ndn", b"hdr"]);
+        let wire = encode_lp_reliable(&interest, 7, None, &[]);
+        assert!(is_lp_packet(&wire));
+
+        let mut rx = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(0, MockBle::new(244));
+        rx.platform_mut().push_fragment(&wire);
+        let mut buf = [0u8; 512];
+        let n = nb::block!(rx.recv(&mut buf)).unwrap();
+        assert_eq!(&buf[..n], &interest[..]);
+    }
+
+    /// Documented gap: multi-fragment NDNLPv2 packets need the std-only
+    /// `ReassemblyBuffer`, so each fragment is dropped (WouldBlock) rather than
+    /// mis-delivered as a partial packet.
+    #[test]
+    fn ndnlpv2_recv_drops_multi_fragment() {
+        use ndn_packet::fragment::fragment_packet;
+        let mut big = [0u8; 2000];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let frags = fragment_packet(&big, 200, 0);
+        assert!(frags.len() > 1, "must actually fragment");
+
+        let mut rx = EmbeddedBleFace::<_, 1024, 512>::new_ndnlpv2(0, MockBle::new(244));
+        let mut buf = [0u8; 512];
+        for f in &frags {
+            rx.platform_mut().push_fragment(f);
+            assert!(matches!(rx.recv(&mut buf), Err(nb::Error::WouldBlock)));
+        }
     }
 }
