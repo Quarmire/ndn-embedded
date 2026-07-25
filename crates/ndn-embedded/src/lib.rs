@@ -29,12 +29,16 @@
 extern crate alloc;
 
 pub mod clock;
-pub mod endpoint;
 pub mod face;
 pub mod fib;
-pub mod forwarder;
 pub mod pit;
 pub mod signals;
+// The NDN-packet parse/build path (needs `bytes`/heap) — gated so a no-heap consumer skips it.
+#[cfg(feature = "forwarder")]
+pub mod endpoint;
+#[cfg(feature = "forwarder")]
+pub mod forwarder;
+#[cfg(feature = "forwarder")]
 pub mod wire;
 
 #[cfg(feature = "cs")]
@@ -60,9 +64,11 @@ pub mod cobs;
 #[cfg(feature = "ble")]
 pub use ble::{BlePlatform, EmbeddedBleFace};
 pub use clock::{Clock, FnClock, NoOpClock};
+#[cfg(feature = "forwarder")]
 pub use endpoint::{Consumer, EndpointError, Producer};
 pub use face::{ErasedFace, Face, FaceId};
 pub use fib::{Fib, FibEntry};
+#[cfg(feature = "forwarder")]
 pub use forwarder::Forwarder;
 pub use pit::{Pit, PitEntry};
 pub use signals::SignalTable;

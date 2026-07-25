@@ -17,32 +17,39 @@ license.workspace = true
 [package.metadata.scope]
 classification = "extension"
 
+# `forwarder` (DEFAULT ON) compiles the NDN-packet parse/build path (`forwarder`, `wire`, `endpoint`),
+# which needs a heap via `bytes::Bytes`. Turning it OFF (`default-features = false`) leaves only the
+# allocation-free primitives — `fib` / `pit` / `cs` / `cobs` / `clock` / `face` / `signals` — so a
+# no-heap MCU consumer can use the Content Store + name-hash keyspace without a global allocator.
 [features]
-default  = []
+default  = ["forwarder"]
+forwarder = ["dep:ndn-tlv", "dep:ndn-packet", "dep:bytes"]
 alloc    = ["dep:hashbrown"]  # heap allocator present
-cs       = []                 # enable content store
+cs       = []                 # enable content store (allocation-free)
 ipc      = []                 # app-to-forwarder SPSC queues
-sched    = []                 # scheduled forwards (ForwardAction::After) + overhear suppression
+sched    = ["forwarder"]      # scheduled forwards (ForwardAction::After) + overhear suppression
 crypto   = ["dep:ndn-crypto-core"]  # Ed25519 sign/verify of Data via the shared no_std core
-mgmt     = ["alloc"]         # read-only NFD ForwarderStatus dataset (/localhost/nfd/status/general)
-ble      = []                 # BLE GATT face (BlePlatform trait + EmbeddedBleFace)
+mgmt     = ["alloc", "forwarder"]  # read-only NFD ForwarderStatus dataset (/localhost/nfd/status/general)
+ble      = ["forwarder"]      # BLE GATT face (BlePlatform trait + EmbeddedBleFace)
 ## `ChannelBlePlatform` — a `BlePlatform` backed by a pair of embassy
 ## channels, for bridging an async GATT server (e.g. trouble-host) to the
 ## synchronous `EmbeddedBleFace`. Pulls in `embassy-sync`.
 embassy  = ["ble", "dep:embassy-sync"]
 ## Route Arc/Bytes through portable-atomic on no-CAS targets (riscv32imc etc.).
 ## See `ndn-packet`'s `portable-atomic` feature for the trade-offs.
-portable-atomic = ["ndn-packet/portable-atomic", "bytes/extra-platforms"]
+portable-atomic = ["forwarder", "ndn-packet/portable-atomic", "bytes/extra-platforms"]
 
 [dependencies]
-ndn-tlv    = { workspace = true }
-ndn-packet = { workspace = true }
+# The packet-parsing deps are optional: only the `forwarder` feature (default) pulls them, and only
+# `bytes` (Bytes) needs a heap — so a no-heap consumer builds with just fib/pit/cs/cobs.
+ndn-tlv    = { workspace = true, optional = true }
+ndn-packet = { workspace = true, optional = true }
 ndn-fwd-core = { workspace = true }
 ndn-signals-core = { workspace = true }
 ndn-mgmt-wire = { workspace = true }
 heapless   = { workspace = true }
 nb         = { workspace = true }
-bytes      = { workspace = true }
+bytes      = { workspace = true, optional = true }
 hashbrown  = { version = "0.15", optional = true, default-features = false }
 embassy-sync = { version = "0.7", optional = true, default-features = false }
 # Shared no_std security core (Ed25519 sign/verify of Data); deterministic
