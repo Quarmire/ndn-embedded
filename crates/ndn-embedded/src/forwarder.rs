@@ -180,7 +180,9 @@ impl<const P: usize, const F: usize, C: Clock, Cs: CsStore> Forwarder<P, F, C, C
 
         // Content Store hit: serve the cached Data straight back to the
         // requester and stop — no forwarding, no PIT entry. (No-op with NoCs.)
-        if let Some(cached) = self.cs.lookup(components.as_slice(), now_ms) {
+        // A stale entry answers only an Interest without MustBeFresh.
+        let must_be_fresh = interest.selectors().must_be_fresh;
+        if let Some(cached) = self.cs.lookup(components.as_slice(), must_be_fresh, now_ms) {
             if let Some(face) = faces.iter_mut().find(|f| f.face_id() == incoming_face) {
                 let _ = face.send(cached);
             }
@@ -641,6 +643,70 @@ mod tests {
             assert_eq!(face0.sent[0].as_slice(), &dbuf[..dn]);
             assert_eq!(face1.sent.len(), 0, "must not forward on a cache hit");
             assert_eq!(fw.pit.len(), 0, "no PIT entry on a cache hit");
+        }
+
+        /// FreshnessPeriod-0 Data is admitted stale. As in NFD's CS, it then
+        /// answers an exact-name Interest without MustBeFresh from the cache,
+        /// and never a MustBeFresh one, which is forwarded.
+        #[test]
+        fn stale_data_served_to_exact_name_but_not_must_be_fresh() {
+            let mut fw = Forwarder::<16, 4, NoOpClock, _>::with_cs(
+                fib_ndn(),
+                NoOpClock,
+                ContentStore::<4, 256>::new(),
+            );
+            let mut face0 = MockFace::new(0);
+            let mut face1 = MockFace::new(1);
+            let interest = |nonce: u32, must_be_fresh: bool| {
+                let mut buf = [0u8; 256];
+                let n = encode_interest(
+                    &mut buf,
+                    &[b"ndn", b"blob", b"v1"],
+                    nonce,
+                    4000,
+                    false,
+                    must_be_fresh,
+                )
+                .unwrap();
+                (buf, n)
+            };
+            // No FreshnessPeriod: stale from the moment it is cached.
+            let mut dbuf = [0u8; 256];
+            let dn = encode_data(&mut dbuf, &[b"ndn", b"blob", b"v1"], b"immutable").unwrap();
+
+            let (mut first, n1) = interest(1, false);
+            let (mut exact, n2) = interest(2, false);
+            let (mut fresh, n3) = interest(3, true);
+            {
+                let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+                fw.process_packet(&mut first[..n1], 0, &mut faces);
+                fw.process_packet(&mut dbuf[..dn], 1, &mut faces);
+            }
+            assert_eq!(face0.sent.len(), 1, "the Data reaches the requester");
+            assert_eq!(face1.sent.len(), 1, "the first Interest is forwarded");
+
+            {
+                let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+                fw.process_packet(&mut exact[..n2], 0, &mut faces);
+            }
+            assert_eq!(
+                face0.sent.len(),
+                2,
+                "a stale entry must answer an exact-name Interest without MustBeFresh"
+            );
+            assert_eq!(face0.sent[1].as_slice(), &dbuf[..dn]);
+            assert_eq!(face1.sent.len(), 1, "a cache hit is not forwarded");
+
+            {
+                let mut faces: [&mut dyn ErasedFace; 2] = [&mut face0, &mut face1];
+                fw.process_packet(&mut fresh[..n3], 0, &mut faces);
+            }
+            assert_eq!(
+                face0.sent.len(),
+                2,
+                "a stale entry must not answer a MustBeFresh Interest"
+            );
+            assert_eq!(face1.sent.len(), 2, "the MustBeFresh Interest is forwarded");
         }
     }
 

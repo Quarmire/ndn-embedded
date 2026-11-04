@@ -50,13 +50,15 @@ impl<const N: usize, const MAX_LEN: usize> ContentStore<N, MAX_LEN> {
         }
     }
 
-    pub fn lookup(&self, name_hash: u64, now_ms: u32) -> Option<&[u8]> {
-        for entry in &self.entries {
-            if entry.len > 0 && entry.name_hash == name_hash && entry.is_fresh(now_ms) {
-                return Some(entry.data());
-            }
-        }
-        None
+    /// The cached Data wire for `name_hash`. A stale entry answers only an
+    /// Interest without `must_be_fresh`, as NFD's CS does: immutable Data
+    /// (FreshnessPeriod 0) is fetched by exact name.
+    pub fn lookup(&self, name_hash: u64, must_be_fresh: bool, now_ms: u32) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|e| e.len > 0 && e.name_hash == name_hash)
+            .filter(|e| !must_be_fresh || e.is_fresh(now_ms))
+            .map(CsEntry::data)
     }
 
     /// `data` is silently truncated to `MAX_LEN`; size `MAX_LEN` to the
@@ -109,8 +111,8 @@ impl<const N: usize, const MAX_LEN: usize> Default for ContentStore<N, MAX_LEN> 
 impl<const N: usize, const MAX_LEN: usize> ndn_fwd_core::store::CsStore
     for ContentStore<N, MAX_LEN>
 {
-    fn lookup(&self, components: &[&[u8]], now_ms: u32) -> Option<&[u8]> {
-        self.lookup(crate::pit::hash_name(components), now_ms)
+    fn lookup(&self, components: &[&[u8]], must_be_fresh: bool, now_ms: u32) -> Option<&[u8]> {
+        self.lookup(crate::pit::hash_name(components), must_be_fresh, now_ms)
     }
 
     fn admit(&mut self, components: &[&[u8]], wire: &[u8], freshness_ms: u32, now_ms: u32) {
@@ -135,15 +137,16 @@ mod tests {
     fn insert_and_lookup() {
         let mut cs = ContentStore::<4, 64>::new();
         cs.insert(0xABCD, b"data-bytes", 1000, 0);
-        let result = cs.lookup(0xABCD, 500);
+        let result = cs.lookup(0xABCD, true, 500);
         assert_eq!(result, Some(b"data-bytes" as &[u8]));
     }
 
     #[test]
-    fn stale_entry_not_returned() {
+    fn stale_entry_answers_only_without_must_be_fresh() {
         let mut cs = ContentStore::<4, 64>::new();
         cs.insert(0xABCD, b"data", 100, 0);
-        assert!(cs.lookup(0xABCD, 200).is_none());
+        assert!(cs.lookup(0xABCD, true, 200).is_none());
+        assert_eq!(cs.lookup(0xABCD, false, 200), Some(b"data" as &[u8]));
     }
 
     #[test]
@@ -152,8 +155,8 @@ mod tests {
         cs.insert(1, b"one", 1000, 0);
         cs.insert(2, b"two", 1000, 0);
         cs.insert(3, b"three", 1000, 0);
-        assert!(cs.lookup(1, 0).is_none());
-        assert!(cs.lookup(2, 0).is_some());
-        assert!(cs.lookup(3, 0).is_some());
+        assert!(cs.lookup(1, false, 0).is_none());
+        assert!(cs.lookup(2, false, 0).is_some());
+        assert!(cs.lookup(3, false, 0).is_some());
     }
 }
